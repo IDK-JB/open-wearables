@@ -410,7 +410,11 @@ class BaseOAuthTemplate(ABC):
 
         scope = user_info.get("scope") or (token_response.scope if self.use_token_scope_fallback else None)
 
-        token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=token_response.expires_in)
+        token_expires_at = (
+            None
+            if token_response.expires_in is None
+            else datetime.now(timezone.utc) + timedelta(seconds=token_response.expires_in)
+        )
 
         existing_connection = self.connection_repo.get_by_user_and_provider(
             db,
