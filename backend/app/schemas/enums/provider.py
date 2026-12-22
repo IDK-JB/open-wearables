@@ -18,6 +18,7 @@ class ProviderName(str, Enum):
     ULTRAHUMAN = "ultrahuman"
     SENSORBIO = "sensorbio"
     WITHINGS = "withings"
+    INTERVALS_ICU = "intervals_icu"
     UNKNOWN = "unknown"
     INTERNAL = "internal"
 
@@ -62,4 +63,5 @@ DEFAULT_PROVIDER_PRIORITY: dict[ProviderName, int] = {
     ProviderName.STRAVA: 12,
     ProviderName.ULTRAHUMAN: 13,
     ProviderName.WITHINGS: 14,
+    ProviderName.INTERVALS_ICU: 15,
 }
