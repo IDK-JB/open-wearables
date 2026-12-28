@@ -8,16 +8,21 @@ from uuid import uuid4
 import httpx
 import pytest
 import respx
+from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import EventRecord, SeriesSample, UserConnection, WorkoutDetails
 from app.schemas.enums import ProviderName
 from app.schemas.model_crud.credentials import OAuthState
+from app.schemas.providers.garmin import ActivityJSON as GarminActivityJSON
 from app.schemas.providers.intervals_icu import IntervalsIcuActivityJSON
+from app.services.priority_service import priority_service
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.providers.intervals_icu.strategy import IntervalsIcuStrategy
-from tests.factories import UserConnectionFactory, UserFactory
+from tests.factories import ApiKeyFactory, UserConnectionFactory, UserFactory
+from tests.utils import api_key_headers
 
 BASE = "https://intervals.icu"
 ACTIVITIES_URL = f"{BASE}/api/v1/athlete/0/activities"
@@ -175,3 +180,87 @@ class TestLoadData:
         assert self._sync(db, strategy, user.id) == 1
         assert db.query(EventRecord).count() == 1
         assert db.query(SeriesSample).count() == 0
+
+
+class TestSameSessionFromGarmin:
+    """A session can reach us from Garmin directly and through Intervals.icu: `per_session` shows it once."""
+
+    @pytest.fixture
+    def user(self, db: Session) -> Any:
+        user = UserFactory()
+        UserConnectionFactory(user=user, provider="intervals_icu", refresh_token=None, token_expires_at=None)
+        # The order the init script gives them.
+        priority_service.update_provider_priority(db, ProviderName.GARMIN, 2)
+        priority_service.update_provider_priority(db, ProviderName.INTERVALS_ICU, 15)
+        return user
+
+    @staticmethod
+    def _garmin(db: Session, user_id: Any, start: str = RUN["start_date"], duration: int = 1790) -> None:
+        workouts = ProviderFactory().get_provider("garmin").workouts
+        assert isinstance(workouts, GarminWorkouts)
+        activity = GarminActivityJSON(
+            userId="g1",
+            activityId=int(datetime.fromisoformat(start).timestamp()),
+            activityType="RUNNING",
+            startTimeInSeconds=int(datetime.fromisoformat(start).timestamp()),
+            durationInSeconds=duration,
+            deviceName="Garmin Forerunner 265",
+            distanceInMeters=5000.5,
+        )
+        workouts.process_push_activities(db, [activity], user_id)
+
+    @staticmethod
+    def _intervals(db: Session, user_id: Any, mock: respx.MockRouter, *activities: dict[str, Any]) -> None:
+        mock.get(ACTIVITIES_URL).respond(json=list(activities or [RUN]))
+        end = datetime(2026, 12, 21, tzinfo=timezone.utc)
+        ProviderFactory().get_provider("intervals_icu").workouts.load_data(
+            db, user_id, start=end - timedelta(days=7), end=end
+        )
+
+    @staticmethod
+    def _shown(client: TestClient, user_id: Any) -> list[str]:
+        response = client.get(
+            f"/api/v1/users/{user_id}/events/workouts",
+            headers=api_key_headers(ApiKeyFactory().plain_key),
+            params={"start_date": "2026-12-14", "end_date": "2026-12-22", "source_selection": "per_session"},
+        )
+        assert response.status_code == 200, response.text
+        return [workout["source"]["provider"] for workout in response.json()["data"]]
+
+    @pytest.mark.parametrize("garmin_first", [True, False])
+    def test_shown_once_whatever_arrives_first(
+        self, client: TestClient, db: Session, user: Any, respx_mock: respx.MockRouter, garmin_first: bool
+    ) -> None:
+        if garmin_first:
+            self._garmin(db, user.id)
+            self._intervals(db, user.id, respx_mock)
+        else:
+            self._intervals(db, user.id, respx_mock)
+            assert self._shown(client, user.id) == ["intervals_icu"]
+            self._garmin(db, user.id)
+        # Both deliver again: Garmin resends, Intervals.icu is pulled every hour.
+        self._garmin(db, user.id)
+        self._intervals(db, user.id, respx_mock)
+
+        assert db.query(EventRecord).count() == 2
+        assert self._shown(client, user.id) == ["garmin"]
+
+    def test_a_session_only_one_source_has_is_kept(
+        self, client: TestClient, db: Session, user: Any, respx_mock: respx.MockRouter
+    ) -> None:
+        # Garmin only at 06:00, both at 08:00, Intervals.icu only at 08:31, right after.
+        self._garmin(db, user.id, start="2026-12-20T06:00:00Z")
+        self._garmin(db, user.id)
+        cooldown = {**RUN, "id": "i124", "start_date": "2026-12-20T08:31:00Z", "elapsed_time": 600}
+        self._intervals(db, user.id, respx_mock, RUN, cooldown)
+
+        assert self._shown(client, user.id) == ["intervals_icu", "garmin", "garmin"]
+
+    def test_the_configured_priority_decides(
+        self, client: TestClient, db: Session, user: Any, respx_mock: respx.MockRouter
+    ) -> None:
+        self._garmin(db, user.id)
+        self._intervals(db, user.id, respx_mock)
+        priority_service.update_provider_priority(db, ProviderName.INTERVALS_ICU, 1)
+
+        assert self._shown(client, user.id) == ["intervals_icu"]
