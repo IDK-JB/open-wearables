@@ -147,6 +147,11 @@ def workout_energy() -> ColumnElement:
     )
 
 
+# Two sources that pass on the same recording give it the same start and distance, give or take rounding.
+SAME_START_SECONDS = 10
+SAME_DISTANCE_SHARE = 0.01
+
+
 class EventRecordRepository(
     CrudRepository[EventRecord, EventRecordCreate, EventRecordUpdate],
 ):
@@ -868,7 +873,11 @@ class EventRecordRepository(
         query_params: EventRecordQueryParams,
         ranking: SourceRanking,
     ) -> Query:
-        """Unexecuted ids of the sessions no better-ranked source of the requested ones covers by the overlap share."""
+        """Unexecuted ids of the sessions no better-ranked source of the requested ones covers by the overlap share.
+
+        A workout is also a copy when a better-ranked one has its start and distance: providers don't agree on the
+        end of a paused workout (timer or elapsed time), so a long pause can bring the overlap under the share.
+        """
         provider_rank, device_rank, _ = ranking.order_terms()
         # Not narrowed by type: a better copy labelled another type still counts.
         filters = [
@@ -886,10 +895,12 @@ class EventRecordRepository(
                 EventRecord.data_source_id.label("source_id"),
                 EventRecord.start_datetime.label("start"),
                 EventRecord.end_datetime.label("end"),
+                WorkoutDetails.distance.label("distance"),
                 provider_rank.label("provider_rank"),
                 device_rank.label("device_rank"),
             )
             .join(DataSource, EventRecord.data_source_id == DataSource.id)
+            .outerjoin(WorkoutDetails, WorkoutDetails.record_id == EventRecord.id)
             .where(*filters)
             .cte("sessions")
         )
@@ -914,6 +925,18 @@ class EventRecordRepository(
 
         this, other = sessions.alias("this"), sessions.alias("other")
         overlap = func.least(this.c.end, other.c.end) - func.greatest(this.c.start, other.c.start)
+        covers = (
+            func.sum(func.extract("epoch", overlap))
+            >= func.extract("epoch", this.c.end - this.c.start) * settings.session_duplicate_overlap
+        )
+        # NULL without a distance on both sides (sleep, strength): only the overlap decides then.
+        same_recording = func.bool_or(
+            and_(
+                func.abs(func.extract("epoch", other.c.start - this.c.start)) <= SAME_START_SECONDS,
+                this.c.distance > 0,
+                func.abs(other.c.distance - this.c.distance) <= this.c.distance * SAME_DISTANCE_SHARE,
+            )
+        )
         covered = (
             select(this.c.id)
             .select_from(pairs.join(this, this.c.id == pairs.c.this_id).join(other, other.c.id == pairs.c.other_id))
@@ -924,10 +947,7 @@ class EventRecordRepository(
                 other.c.end > this.c.start,
             )
             .group_by(this.c.id, this.c.start, this.c.end, other.c.source_id)
-            .having(
-                func.sum(func.extract("epoch", overlap))
-                >= func.extract("epoch", this.c.end - this.c.start) * settings.session_duplicate_overlap
-            )
+            .having(or_(covers, same_recording))
         )
         return db_session.query(sessions.c.id).filter(sessions.c.id.notin_(covered))
 

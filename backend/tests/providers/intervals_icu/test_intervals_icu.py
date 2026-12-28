@@ -264,3 +264,20 @@ class TestSameSessionFromGarmin:
         priority_service.update_provider_priority(db, ProviderName.INTERVALS_ICU, 1)
 
         assert self._shown(client, user.id) == ["intervals_icu"]
+
+    def test_a_long_pause_does_not_split_the_session_in_two(
+        self, client: TestClient, db: Session, user: Any, respx_mock: respx.MockRouter
+    ) -> None:
+        # Garmin sends the timer duration, Intervals.icu the elapsed one: here a third of it.
+        self._garmin(db, user.id)
+        self._intervals(db, user.id, respx_mock, {**RUN, "elapsed_time": 5400})
+
+        assert self._shown(client, user.id) == ["garmin"]
+
+    def test_a_short_garmin_session_does_not_hide_a_longer_one_around_it(
+        self, client: TestClient, db: Session, user: Any, respx_mock: respx.MockRouter
+    ) -> None:
+        self._garmin(db, user.id, start="2026-12-20T08:20:00Z", duration=600)
+        self._intervals(db, user.id, respx_mock, {**RUN, "elapsed_time": 5400})
+
+        assert self._shown(client, user.id) == ["garmin", "intervals_icu"]
