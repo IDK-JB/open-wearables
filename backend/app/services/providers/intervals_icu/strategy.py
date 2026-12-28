@@ -1,11 +1,12 @@
 from app.services.providers.base_strategy import BaseProviderStrategy, ProviderCapabilities, ProviderCoverage
 from app.services.providers.intervals_icu.coverage import HEALTH_SCORES, SLEEP_FIELDS, TIMESERIES, WORKOUT_FIELDS
 from app.services.providers.intervals_icu.oauth import IntervalsIcuOAuth
+from app.services.providers.intervals_icu.webhook_handler import IntervalsIcuWebhookHandler
 from app.services.providers.intervals_icu.workouts import IntervalsIcuWorkouts
 
 
 class IntervalsIcuStrategy(BaseProviderStrategy):
-    """Intervals.icu provider implementation: workouts only, pulled over REST."""
+    """Intervals.icu provider implementation: workouts only, pulled over REST, periodically and on webhooks."""
 
     def __init__(self):
         super().__init__()
@@ -24,6 +25,7 @@ class IntervalsIcuStrategy(BaseProviderStrategy):
             oauth=self.oauth,
         )
         self.data_247 = None
+        self.webhooks = IntervalsIcuWebhookHandler(workouts=self.workouts, workout_repo=self.workout_repo)
 
     @property
     def name(self) -> str:
@@ -44,4 +46,4 @@ class IntervalsIcuStrategy(BaseProviderStrategy):
 
     @property
     def capabilities(self) -> ProviderCapabilities:
-        return ProviderCapabilities(rest_pull=True)
+        return ProviderCapabilities(rest_pull=True, webhook_ping=True)

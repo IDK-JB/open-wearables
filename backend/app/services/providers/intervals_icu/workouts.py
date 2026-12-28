@@ -196,30 +196,36 @@ class IntervalsIcuWorkouts(BaseWorkoutsTemplate):
                 "Intervals.icu stream ingestion failed; keeping the workout", exc_info=exc, activity_id=activity.id
             )
 
+    def _save_activity(self, db: DbSession, user_id: UUID, raw: Any) -> bool:
+        """Create or refresh one activity. False when there is nothing usable in it."""
+        try:
+            activity = IntervalsIcuActivityJSON.model_validate(raw)
+        except ValueError as exc:
+            logger.warning(
+                "Failed to parse Intervals.icu activity",
+                provider=self.provider_name,
+                action="intervals_icu_parse_error",
+                user_id=str(user_id),
+                error=str(exc),
+            )
+            return False
+        if not self._is_usable(activity):
+            return False
+        record, detail = self._normalize_workout(activity, user_id)
+        created = event_record_service.create(db, record)
+        event_record_service.create_detail(db, detail.model_copy(update={"record_id": created.id}))
+        self._ingest_workout_streams(db, user_id, activity, record)
+        return True
+
+    def load_single_workout(self, db: DbSession, user_id: UUID, activity_id: str) -> int:
+        """Fetch and save one activity. Returns 1 when it was saved."""
+        raw = self._make_api_request(db, user_id, f"/api/v1/activity/{activity_id}")
+        return int(self._save_activity(db, user_id, raw))
+
     def load_data(self, db: DbSession, user_id: UUID, **kwargs: Any) -> int:
         """Pull and save the activities of a date range (last 30 days by default)."""
         now = datetime.now(timezone.utc)
         start = _to_datetime(kwargs.get("start") or kwargs.get("start_date"), now - timedelta(days=30))
         end = _to_datetime(kwargs.get("end") or kwargs.get("end_date"), now)
 
-        count = 0
-        for raw in self.get_workouts(db, user_id, start, end):
-            try:
-                activity = IntervalsIcuActivityJSON.model_validate(raw)
-            except ValueError as exc:
-                logger.warning(
-                    "Failed to parse Intervals.icu activity",
-                    provider=self.provider_name,
-                    action="intervals_icu_parse_error",
-                    user_id=str(user_id),
-                    error=str(exc),
-                )
-                continue
-            if not self._is_usable(activity):
-                continue
-            record, detail = self._normalize_workout(activity, user_id)
-            created = event_record_service.create(db, record)
-            event_record_service.create_detail(db, detail.model_copy(update={"record_id": created.id}))
-            self._ingest_workout_streams(db, user_id, activity, record)
-            count += 1
-        return count
+        return sum(self._save_activity(db, user_id, raw) for raw in self.get_workouts(db, user_id, start, end))
