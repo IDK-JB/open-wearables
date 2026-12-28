@@ -330,20 +330,25 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         db_session.refresh(connection)
         return connection
 
+    @staticmethod
+    def _expires_at(expires_in: int | None) -> datetime | None:
+        """None for a token that never expires."""
+        return None if expires_in is None else datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+
     def update_tokens(
         self,
         db_session: DbSession,
         connection: UserConnection,
         access_token: str,
         refresh_token: str | None,
-        expires_in: int,
+        expires_in: int | None,
     ) -> UserConnection:
         """Update connection with new tokens after refresh."""
 
         connection.access_token = access_token
         if refresh_token:
             connection.refresh_token = refresh_token
-        connection.token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        connection.token_expires_at = self._expires_at(expires_in)
         connection.updated_at = datetime.now(timezone.utc)
         db_session.add(connection)
         db_session.commit()
@@ -356,7 +361,7 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         connection: UserConnection,
         access_token: str,
         refresh_token: str | None,
-        expires_in: int,
+        expires_in: int | None,
         provider_user_id: str | None = None,
         provider_username: str | None = None,
         scope: str | None = None,
@@ -367,7 +372,7 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         connection.access_token = access_token
         if refresh_token:
             connection.refresh_token = refresh_token
-        connection.token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        connection.token_expires_at = self._expires_at(expires_in)
 
         if provider_user_id and not connection.provider_user_id:
             connection.provider_user_id = provider_user_id

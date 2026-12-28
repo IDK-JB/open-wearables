@@ -29,7 +29,7 @@ class OAuthTokenResponse(BaseModel):
     access_token: str
     token_type: str
     refresh_token: str | None = None
-    expires_in: int
+    expires_in: int | None = None  # absent when the token never expires (e.g. Intervals.icu)
     scope: str | None = None
 
 

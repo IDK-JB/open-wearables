@@ -250,6 +250,11 @@ class Settings(BaseSettings):
     strava_stream_retry_max_attempts: int = Field(3, ge=0)
     strava_stream_retry_base_delay_seconds: int = Field(300, gt=0)
 
+    # INTERVALS.ICU OAUTH SETTINGS
+    intervals_icu_client_id: str | None = None
+    intervals_icu_client_secret: SecretStr | None = None
+    intervals_icu_default_scope: str = "ACTIVITY:READ"
+
     # ULTRAHUMAN OAUTH SETTINGS
     ultrahuman_client_id: str | None = None
     ultrahuman_client_secret: SecretStr | None = None
