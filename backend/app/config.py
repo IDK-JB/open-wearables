@@ -254,6 +254,7 @@ class Settings(BaseSettings):
     intervals_icu_client_id: str | None = None
     intervals_icu_client_secret: SecretStr | None = None
     intervals_icu_default_scope: str = "ACTIVITY:READ"
+    intervals_icu_webhook_secret: SecretStr | None = None
 
     # ULTRAHUMAN OAUTH SETTINGS
     ultrahuman_client_id: str | None = None
