@@ -37,8 +37,9 @@ SessionSourceSelectionQuery = Annotated[
     Query(
         description="`all` returns every source's sessions. `per_session` drops a session when the sessions of one "
         "source ranked higher by provider, then device type priority, cover at least `SESSION_DUPLICATE_OVERLAP` of "
-        "it (default 0.5); sessions nothing better covers stay, and equally ranked sources never hide each other. "
-        "Source filters narrow which sessions compete. Defaults to `all`."
+        "it (default 0.5) or, for workouts, when one of them has its start and distance; sessions nothing better "
+        "covers stay, and equally ranked sources never hide each other. Source filters narrow which sessions compete. "
+        "Defaults to `all`."
     ),
 ]
 FilterByPriorityQuery = Annotated[bool, Query(deprecated=True, description="Same as source_selection=per_session.")]
