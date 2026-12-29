@@ -1,3 +1,4 @@
+import gzip
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -6,6 +7,7 @@ from uuid import UUID, uuid4
 from app.config import settings
 from app.constants.workout_types import get_unified_intervals_icu_workout_type
 from app.database import DbSession
+from app.models import EventRecordDetail
 from app.schemas.enums import EntrySource, EventCategory, SeriesType
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
@@ -15,6 +17,8 @@ from app.schemas.model_crud.activities import (
 )
 from app.schemas.providers.intervals_icu import IntervalsIcuActivityJSON, IntervalsIcuStreamJSON
 from app.services.event_record_service import event_record_service
+from app.services.fit_parser import parse_fit_file
+from app.services.providers.api_client import download_binary_content
 from app.services.providers.intervals_icu.coverage import STREAM_SERIES_TYPE, STREAM_TYPES_PARAM, TIMESERIES
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.timeseries_service import timeseries_service
@@ -22,6 +26,8 @@ from app.utils.dates import offset_to_iso
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
+
+GZIP_MAGIC = b"\x1f\x8b"
 
 
 def _utc(value: datetime) -> datetime:
@@ -196,6 +202,41 @@ class IntervalsIcuWorkouts(BaseWorkoutsTemplate):
                 "Intervals.icu stream ingestion failed; keeping the workout", exc_info=exc, activity_id=activity.id
             )
 
+    def _ingest_laps(
+        self, db: DbSession, user_id: UUID, activity: IntervalsIcuActivityJSON, detail: EventRecordDetail
+    ) -> None:
+        """Persist the laps of the device's own file, once. A failure never costs the workout itself.
+
+        Intervals.icu's `icu_intervals` are not used: they can be detected from the data or edited,
+        so they are not always the laps the athlete took.
+        """
+        if (activity.file_type or "").lower() != "fit" or getattr(detail, "segments", None) is not None:
+            return
+        record_id = detail.record_id
+        try:
+            content = download_binary_content(
+                db=db,
+                user_id=user_id,
+                connection_repo=self.connection_repo,
+                oauth=self.oauth,
+                provider_name=self.provider_name,
+                url=f"{self.api_base_url}/api/v1/activity/{activity.id}/file",
+            )
+            # The original file is served gzipped, whatever the headers say.
+            if content.startswith(GZIP_MAGIC):
+                content = gzip.decompress(content)
+            # An empty list is stored too, so the next pull does not download the file again.
+            segments = parse_fit_file(content, user_id, source=self.provider_name).segments
+            with db.begin_nested():
+                event_record_service.event_record_detail_repo.update_workout_fields(
+                    db, record_id, {"segments": segments}
+                )
+            db.commit()
+        except Exception as exc:
+            logger.error(
+                "Intervals.icu lap ingestion failed; keeping the workout", exc_info=exc, activity_id=activity.id
+            )
+
     def _save_activity(self, db: DbSession, user_id: UUID, raw: Any) -> bool:
         """Create or refresh one activity. False when there is nothing usable in it."""
         try:
@@ -213,7 +254,8 @@ class IntervalsIcuWorkouts(BaseWorkoutsTemplate):
             return False
         record, detail = self._normalize_workout(activity, user_id)
         created = event_record_service.create(db, record)
-        event_record_service.create_detail(db, detail.model_copy(update={"record_id": created.id}))
+        stored = event_record_service.create_detail(db, detail.model_copy(update={"record_id": created.id}))
+        self._ingest_laps(db, user_id, activity, stored)
         self._ingest_workout_streams(db, user_id, activity, record)
         return True
 

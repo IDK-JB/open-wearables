@@ -16,6 +16,7 @@ class IntervalsIcuActivityJSON(BaseModel):
     name: str | None = None
     source: str | None = None
     device_name: str | None = None
+    file_type: str | None = None  # of the uploaded file: fit, gpx, tcx
     start_date: datetime | None = None  # UTC
     start_date_local: datetime | None = None  # wall clock, no offset
     elapsed_time: int | None = None

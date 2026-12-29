@@ -1,5 +1,6 @@
 """Intervals.icu: OAuth without expiry, activity mapping, stream ingestion."""
 
+import gzip
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import patch
@@ -22,11 +23,13 @@ from app.services.providers.factory import ProviderFactory
 from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.providers.intervals_icu.strategy import IntervalsIcuStrategy
 from tests.factories import ApiKeyFactory, UserConnectionFactory, UserFactory
+from tests.fixtures.fit_builder import make_running_fit
 from tests.utils import api_key_headers
 
 BASE = "https://intervals.icu"
 ACTIVITIES_URL = f"{BASE}/api/v1/athlete/0/activities"
 STREAMS_URL = f"{BASE}/api/v1/activity/i123/streams.json"
+FILE_URL = f"{BASE}/api/v1/activity/i123/file"
 
 RUN: dict[str, Any] = {
     "id": "i123",
@@ -180,6 +183,53 @@ class TestLoadData:
         assert self._sync(db, strategy, user.id) == 1
         assert db.query(EventRecord).count() == 1
         assert db.query(SeriesSample).count() == 0
+
+    @pytest.mark.parametrize("compress", [gzip.compress, bytes])
+    def test_stores_the_laps_of_the_device_file_once(
+        self, db: Session, strategy: IntervalsIcuStrategy, user: Any, respx_mock: respx.MockRouter, compress: Any
+    ) -> None:
+        respx_mock.get(ACTIVITIES_URL).respond(json=[{**RUN, "file_type": "fit"}])
+        respx_mock.get(STREAMS_URL).respond(json=STREAMS)
+        file = respx_mock.get(FILE_URL).respond(content=compress(make_running_fit()))
+
+        self._sync(db, strategy, user.id)
+        db.rollback()
+        self._sync(db, strategy, user.id)
+
+        assert file.call_count == 1
+        segments = db.query(WorkoutDetails).one().segments
+        assert segments is not None
+        assert [(s["kind"], s["index"]) for s in segments] == [("lap", 0), ("lap", 1)]
+        assert all(s["elapsed_seconds"] and s["distance_meters"] and s["avg_heart_rate"] for s in segments)
+
+    def test_a_file_that_is_not_fit_is_not_downloaded(
+        self, db: Session, strategy: IntervalsIcuStrategy, user: Any, respx_mock: respx.MockRouter
+    ) -> None:
+        respx_mock.get(ACTIVITIES_URL).respond(json=[{**RUN, "file_type": "gpx"}])
+        respx_mock.get(STREAMS_URL).respond(json=STREAMS)
+
+        assert self._sync(db, strategy, user.id) == 1
+        assert db.query(WorkoutDetails).one().segments is None
+
+    @pytest.mark.parametrize("response", [{"status_code": 404}, {"content": b"not a fit file"}])
+    def test_a_failing_file_keeps_the_session_and_is_tried_again(
+        self,
+        db: Session,
+        strategy: IntervalsIcuStrategy,
+        user: Any,
+        respx_mock: respx.MockRouter,
+        response: dict[str, Any],
+    ) -> None:
+        respx_mock.get(ACTIVITIES_URL).respond(json=[{**RUN, "file_type": "fit"}])
+        respx_mock.get(STREAMS_URL).respond(json=STREAMS)
+        file = respx_mock.get(FILE_URL).respond(**response)
+
+        assert self._sync(db, strategy, user.id) == 1
+        assert self._sync(db, strategy, user.id) == 1
+
+        assert file.call_count == 2
+        assert db.query(WorkoutDetails).one().segments is None
+        assert db.query(SeriesSample).count() == 9
 
 
 class TestSameSessionFromGarmin:

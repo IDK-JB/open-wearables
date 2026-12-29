@@ -16,7 +16,7 @@ STREAM_TYPES_PARAM: str = ",".join(["time", "latlng", *STREAM_SERIES_TYPE])
 # Workout-context only, gated by settings.ingest_workout_samples.
 TIMESERIES: frozenset[SeriesType] = frozenset({*STREAM_SERIES_TYPE.values(), SeriesType.latitude, SeriesType.longitude})
 
-# EventRecordDetail fields populated by workouts.py (/api/v1/athlete/0/activities).
+# EventRecordDetail fields populated by workouts.py (activities; segments: /activity/{id}/file).
 WORKOUT_FIELDS: frozenset[str] = frozenset(
     {
         "heart_rate_avg",
@@ -32,6 +32,7 @@ WORKOUT_FIELDS: frozenset[str] = frozenset(
         "moving_time_seconds",
         "entry_source",
         "label",
+        "segments",
     }
 )
 
