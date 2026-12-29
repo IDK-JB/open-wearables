@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.integrations.rollup_queue import pop_dirty_days
-from app.models import DataSource, EventRecord, EventRecordAggregate, HealthScore, SleepDetails, WorkoutDetails
+from app.models import DataSource, EventRecord, EventRecordAggregate, HealthScore, SleepDetails, User, WorkoutDetails
 from app.repositories import AggregateRepository, data_point_series_repository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.schemas.data_type_coverage import CoverageSpan
@@ -50,6 +50,7 @@ from tests.factories import (
     HealthScoreFactory,
     SleepDetailsFactory,
     UserFactory,
+    WorkoutDetailsFactory,
 )
 
 
@@ -2120,6 +2121,80 @@ class TestGetSleepSessions:
 
         assert {w.id for w in workouts.data} == {garmin_run.id, strava_walk.id}
         assert totals.count == 2
+
+    @pytest.mark.parametrize(
+        ("kept_label", "expected"),
+        [(None, "Easy run"), ("  ", "Easy run"), ("Garmin run", "Garmin run")],
+    )
+    def test_per_session_names_a_workout_after_the_copy_it_hides(
+        self, db: Session, kept_label: str | None, expected: str
+    ) -> None:
+        """Garmin wins but sends no name: the name given in Intervals.icu stays. A name of its own is never replaced."""
+        user, garmin, intervals = self._garmin_over_intervals(db)
+        kept = self._labelled_workout(garmin, kept_label)
+        self._labelled_workout(intervals, "Easy run", start_minute=1, end_minute=59)
+
+        assert self._names(db, user.id, SourceSelection.PER_SESSION) == {kept.id: expected}
+
+    def test_per_session_names_a_paused_workout_after_its_copy(self, db: Session) -> None:
+        """A copy hidden for its start and distance, not its overlap, gives its name too."""
+        user, garmin, intervals = self._garmin_over_intervals(db)
+        kept = self._labelled_workout(garmin, None, end_minute=20, distance=Decimal(5000))
+        self._labelled_workout(intervals, "Run with a stop", distance=Decimal(5010))
+
+        assert self._names(db, user.id, SourceSelection.PER_SESSION) == {kept.id: "Run with a stop"}
+
+    def test_per_session_never_takes_the_name_of_a_workout_it_shows(self, db: Session) -> None:
+        """Neither a warm-up inside a longer ride nor the ride around it borrows the other's name."""
+        user, garmin, intervals = self._garmin_over_intervals(db)
+        warm_up = self._labelled_workout(garmin, None, end_minute=10)
+        ride = self._labelled_workout(intervals, "Long ride")
+        lone_ride = self._labelled_workout(intervals, None, start_minute=300, end_minute=360)
+        lone_warm_up = self._labelled_workout(garmin, "Warm-up", start_minute=300, end_minute=310)
+
+        assert self._names(db, user.id, SourceSelection.PER_SESSION) == {
+            warm_up.id: None,
+            ride.id: "Long ride",
+            lone_ride.id: None,
+            lone_warm_up.id: "Warm-up",
+        }
+
+    def test_every_source_keeps_its_own_name(self, db: Session) -> None:
+        user, garmin, intervals = self._garmin_over_intervals(db)
+        unnamed = self._labelled_workout(garmin, None)
+        named = self._labelled_workout(intervals, "Easy run")
+
+        assert self._names(db, user.id, SourceSelection.ALL) == {unnamed.id: None, named.id: "Easy run"}
+
+    def _garmin_over_intervals(self, db: Session) -> tuple[User, DataSource, DataSource]:
+        user = UserFactory()
+        garmin = DataSourceFactory(user=user, provider="garmin", source="garmin")
+        intervals = DataSourceFactory(user=user, provider="intervals_icu", source="intervals_icu")
+        priority_service.update_provider_priority(db, ProviderName.GARMIN, 1)
+        priority_service.update_provider_priority(db, ProviderName.INTERVALS_ICU, 2)
+        return user, garmin, intervals
+
+    def _labelled_workout(
+        self,
+        mapping: DataSource,
+        label: str | None,
+        start_minute: int = 0,
+        end_minute: int = 60,
+        distance: Decimal | None = None,
+    ) -> EventRecord:
+        start = datetime(2026, 4, 12, 7, 0, tzinfo=timezone.utc)
+        record = EventRecordFactory(
+            mapping=mapping,
+            category="workout",
+            start_datetime=start + timedelta(minutes=start_minute),
+            end_datetime=start + timedelta(minutes=end_minute),
+        )
+        WorkoutDetailsFactory(event_record=record, label=label, distance=distance)
+        return record
+
+    def _names(self, db: Session, user_id: UUID, source_selection: SourceSelection) -> dict[UUID, str | None]:
+        workouts = event_record_service.get_workouts(db, user_id, self._params(), source_selection=source_selection)
+        return {w.id: w.name for w in workouts.data}
 
 
 class TestResolveAvgHr:
