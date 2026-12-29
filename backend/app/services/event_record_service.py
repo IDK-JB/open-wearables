@@ -994,6 +994,16 @@ class EventRecordService(
 
         statistics = self.crud.get_workout_statistics(db_session, [r.id for r, _ in records])
         computed_hr = self._resolve_avg_hr(db_session, [r for r, _ in records], statistics)
+        labels = {r.id: r.workout_detail.label if r.workout_detail else None for r, _ in records}
+        # The kept copy is the best-ranked one, not always the one with the name the user gave the workout.
+        if source_selection == SourceSelection.PER_SESSION:
+            labels |= self.crud.get_hidden_copy_labels(
+                db_session,
+                str(user_id),
+                params,
+                priority_service.get_source_ranking(db_session),
+                [record_id for record_id, label in labels.items() if not (label and label.strip())],
+            )
 
         data = []
         for record, data_source in records:
@@ -1010,7 +1020,7 @@ class EventRecordService(
             workout = Workout(
                 id=record.id,
                 type=record.type or "unknown",
-                name=details.label if details else None,
+                name=labels[record.id],
                 start_time=record.start_datetime,
                 end_time=record.end_datetime,
                 zone_offset=record.zone_offset,

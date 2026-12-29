@@ -1,13 +1,14 @@
 import contextlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import UUID as SQL_UUID
 from sqlalchemy import (
+    CTE,
     ColumnElement,
     Date,
+    FromClause,
     Integer,
     Interval,
     String,
@@ -24,6 +25,7 @@ from sqlalchemy import (
     text,
     tuple_,
 )
+from sqlalchemy import UUID as SQL_UUID
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, defer, selectinload
@@ -866,6 +868,46 @@ class EventRecordRepository(
         )
         return int(row[0]), int(row[1]), int(row[2]), int(row[3]), row[4]
 
+    @staticmethod
+    def _ranked_sessions(user_id: str, query_params: EventRecordQueryParams, ranking: SourceRanking) -> CTE:
+        """The sessions of the requested sources with the ranks that decide which copy of a session is kept."""
+        provider_rank, device_rank, _ = ranking.order_terms()
+        # Not narrowed by type: a better copy labelled another type still counts.
+        filters = [
+            DataSource.user_id == UUID(user_id),
+            EventRecord.category == query_params.category,
+            *source_filter_conditions(query_params, EventRecord.data_source_id),
+        ]
+        if query_params.start_datetime:
+            filters.append(EventRecord.end_datetime > query_params.start_datetime)
+        if query_params.end_datetime:
+            filters.append(EventRecord.start_datetime < query_params.end_datetime)
+        return (
+            select(
+                EventRecord.id.label("id"),
+                EventRecord.data_source_id.label("source_id"),
+                EventRecord.start_datetime.label("start"),
+                EventRecord.end_datetime.label("end"),
+                WorkoutDetails.distance.label("distance"),
+                WorkoutDetails.label.label("label"),
+                provider_rank.label("provider_rank"),
+                device_rank.label("device_rank"),
+            )
+            .join(DataSource, EventRecord.data_source_id == DataSource.id)
+            .outerjoin(WorkoutDetails, WorkoutDetails.record_id == EventRecord.id)
+            .where(*filters)
+            .cte("sessions")
+        )
+
+    @staticmethod
+    def _same_recording(this: FromClause, other: FromClause) -> ColumnElement[bool]:
+        """NULL without a distance on both sides (sleep, strength): only the overlap decides then."""
+        return and_(
+            func.abs(func.extract("epoch", other.c.start - this.c.start)) <= SAME_START_SECONDS,
+            this.c.distance > 0,
+            func.abs(other.c.distance - this.c.distance) <= this.c.distance * SAME_DISTANCE_SHARE,
+        )
+
     def winning_session_record_ids(
         self,
         db_session: DbSession,
@@ -878,32 +920,7 @@ class EventRecordRepository(
         A workout is also a copy when a better-ranked one has its start and distance: providers don't agree on the
         end of a paused workout (timer or elapsed time), so a long pause can bring the overlap under the share.
         """
-        provider_rank, device_rank, _ = ranking.order_terms()
-        # Not narrowed by type: a better copy labelled another type still counts.
-        filters = [
-            DataSource.user_id == UUID(user_id),
-            EventRecord.category == query_params.category,
-            *source_filter_conditions(query_params, EventRecord.data_source_id),
-        ]
-        if query_params.start_datetime:
-            filters.append(EventRecord.end_datetime > query_params.start_datetime)
-        if query_params.end_datetime:
-            filters.append(EventRecord.start_datetime < query_params.end_datetime)
-        sessions = (
-            select(
-                EventRecord.id.label("id"),
-                EventRecord.data_source_id.label("source_id"),
-                EventRecord.start_datetime.label("start"),
-                EventRecord.end_datetime.label("end"),
-                WorkoutDetails.distance.label("distance"),
-                provider_rank.label("provider_rank"),
-                device_rank.label("device_rank"),
-            )
-            .join(DataSource, EventRecord.data_source_id == DataSource.id)
-            .outerjoin(WorkoutDetails, WorkoutDetails.record_id == EventRecord.id)
-            .where(*filters)
-            .cte("sessions")
-        )
+        sessions = self._ranked_sessions(user_id, query_params, ranking)
         # Pairs come from a hash join on shared days instead of comparing every two sessions.
         days = select(
             sessions.c.id,
@@ -929,14 +946,7 @@ class EventRecordRepository(
             func.sum(func.extract("epoch", overlap))
             >= func.extract("epoch", this.c.end - this.c.start) * settings.session_duplicate_overlap
         )
-        # NULL without a distance on both sides (sleep, strength): only the overlap decides then.
-        same_recording = func.bool_or(
-            and_(
-                func.abs(func.extract("epoch", other.c.start - this.c.start)) <= SAME_START_SECONDS,
-                this.c.distance > 0,
-                func.abs(other.c.distance - this.c.distance) <= this.c.distance * SAME_DISTANCE_SHARE,
-            )
-        )
+        same_recording = func.bool_or(self._same_recording(this, other))
         covered = (
             select(this.c.id)
             .select_from(pairs.join(this, this.c.id == pairs.c.this_id).join(other, other.c.id == pairs.c.other_id))
@@ -950,6 +960,37 @@ class EventRecordRepository(
             .having(or_(covers, same_recording))
         )
         return db_session.query(sessions.c.id).filter(sessions.c.id.notin_(covered))
+
+    def get_hidden_copy_labels(
+        self,
+        db_session: DbSession,
+        user_id: str,
+        query_params: EventRecordQueryParams,
+        ranking: SourceRanking,
+        record_ids: Sequence[UUID],
+    ) -> dict[UUID, str]:
+        """Label of the best-ranked labelled copy each of these workouts hides, by the rule that hides copies."""
+        if not record_ids:
+            return {}
+        sessions = self._ranked_sessions(user_id, query_params, ranking)
+        kept, copy = sessions.alias("kept"), sessions.alias("copy")
+        overlap = func.extract("epoch", func.least(kept.c.end, copy.c.end) - func.greatest(kept.c.start, copy.c.start))
+        covers = overlap >= func.extract("epoch", copy.c.end - copy.c.start) * settings.session_duplicate_overlap
+        rows = db_session.execute(
+            select(kept.c.id, copy.c.label)
+            .distinct(kept.c.id)
+            .where(
+                kept.c.id.in_(record_ids),
+                copy.c.source_id != kept.c.source_id,
+                tuple_(kept.c.provider_rank, kept.c.device_rank) < tuple_(copy.c.provider_rank, copy.c.device_rank),
+                kept.c.start < copy.c.end,
+                kept.c.end > copy.c.start,
+                or_(covers, self._same_recording(copy, kept)),
+                func.trim(copy.c.label) != "",
+            )
+            .order_by(kept.c.id, copy.c.provider_rank, copy.c.device_rank, overlap.desc(), copy.c.id)
+        )
+        return {record_id: label for record_id, label in rows}
 
     def get_user_event_counts_by_provider(
         self,

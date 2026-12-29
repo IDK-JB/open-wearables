@@ -39,6 +39,7 @@ SessionSourceSelectionQuery = Annotated[
         "source ranked higher by provider, then device type priority, cover at least `SESSION_DUPLICATE_OVERLAP` of "
         "it (default 0.5) or, for workouts, when one of them has its start and distance; sessions nothing better "
         "covers stay, and equally ranked sources never hide each other. Source filters narrow which sessions compete. "
+        "A kept workout without a name takes the name of the copy it hides. "
         "Defaults to `all`."
     ),
 ]
